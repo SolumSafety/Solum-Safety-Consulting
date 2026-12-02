@@ -37,6 +37,11 @@ import { getProduct, isPurchasable, formatPrice } from "@/lib/products"
 const GENERIC_TOOLBOX_COUNT = 68
 /** Leadership guides shown in full before the "additional" list. */
 const LEADERSHIP_FEATURED = 5
+const genericToolboxBundle = bundles.find((bundle) => bundle.code === "GTBT-SSC-Bundle-001")
+
+function matchesCatalogueItem(item: Pick<TemplateItem, "name" | "code" | "description">, query: string) {
+  return !query || [item.name, item.code, item.description].some((field) => field.toLowerCase().includes(query))
+}
 
 function enquiryHref(name: string, code: string) {
   const params = new URLSearchParams({ enquiry: name, code })
@@ -411,24 +416,13 @@ export function TemplatesCatalogue() {
 
   const q = query.trim().toLowerCase()
 
-  const matchItem = (i: TemplateItem) =>
-    !q ||
-    i.name.toLowerCase().includes(q) ||
-    i.code.toLowerCase().includes(q) ||
-    i.description.toLowerCase().includes(q)
+  const matchItem = (i: TemplateItem) => matchesCatalogueItem(i, q)
 
   const filteredWhs = useMemo(() => whsTemplates.filter(matchItem), [q])
   const filteredProject = useMemo(() => projectDocs.filter(matchItem), [q])
   const filteredLeadership = useMemo(() => leadershipGuides.filter(matchItem), [q])
   const filteredBundles = useMemo(
-    () =>
-      bundles.filter(
-        (b) =>
-          !q ||
-          b.name.toLowerCase().includes(q) ||
-          b.code.toLowerCase().includes(q) ||
-          b.description.toLowerCase().includes(q),
-      ),
+    () => bundles.filter((bundle) => matchesCatalogueItem(bundle, q)),
     [q],
   )
   const filteredIndustry = useMemo(
@@ -438,7 +432,8 @@ export function TemplatesCatalogue() {
       ),
     [q],
   )
-  const genericMatches = !q || "generic toolbox talks".includes(q) || "gtbt".includes(q)
+  const genericMatches = !q || "generic toolbox talks".includes(q) || "gtbt".includes(q) ||
+    (genericToolboxBundle ? matchesCatalogueItem(genericToolboxBundle, q) : false)
 
   const whsGroups = useMemo(
     () =>
@@ -651,8 +646,7 @@ export function TemplatesCatalogue() {
               {/* Generic Toolbox Talks */}
               {f.id === "generic" && (
                 <div className="grid gap-5 md:grid-cols-2 lg:grid-cols-3">
-                  {bundles
-                    .filter((b) => b.code === "GTBT-SSC-Bundle-001")
+                  {(genericToolboxBundle ? [genericToolboxBundle] : [])
                     .map((b) => (
                       <article
                         key={b.code}
@@ -724,7 +718,7 @@ export function TemplatesCatalogue() {
                     </h3>
                     <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
                       {filteredLeadership.slice(0, LEADERSHIP_FEATURED).map((item) => (
-                        <TemplateCard key={item.code} item={item} />
+                        <TemplateCard key={item.code} item={item} maxPages={3} />
                       ))}
                     </div>
                   </div>
@@ -739,7 +733,7 @@ export function TemplatesCatalogue() {
                       </h3>
                       <div className="grid gap-3">
                         {filteredLeadership.slice(LEADERSHIP_FEATURED).map((item) => (
-                          <CompactRow key={item.code} item={item} />
+                          <CompactRow key={item.code} item={item} maxPages={3} />
                         ))}
                       </div>
                     </div>

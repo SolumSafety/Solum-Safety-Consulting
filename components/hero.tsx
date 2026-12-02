@@ -63,7 +63,7 @@ export function Hero() {
               variant="outline"
               className="group border-primary-foreground/30 bg-transparent text-primary-foreground hover:bg-primary-foreground/10 hover:text-primary-foreground"
               nativeButton={false}
-              render={<Link href="#services" />}
+              render={<Link href="/services" />}
             >
               Explore Our Services
               <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" aria-hidden="true" />

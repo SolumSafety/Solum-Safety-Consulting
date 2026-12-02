@@ -3,6 +3,7 @@ import Link from "next/link"
 import { SiteHeader } from "@/components/site-header"
 import { SiteFooter } from "@/components/site-footer"
 import { getSupabaseAdmin } from "@/lib/supabase-admin"
+import DOMPurify from "isomorphic-dompurify"
 export const revalidate = 3600
 async function getPost(slug: string) {
   const supabaseAdmin = getSupabaseAdmin()
@@ -67,7 +68,7 @@ export default async function BlogPostPage({ params }: { params: Promise<{ slug:
               marker:text-[#C9A84C]
               prose-blockquote:border-l-4 prose-blockquote:border-[#C9A84C] prose-blockquote:bg-[#FFF8EC] prose-blockquote:py-3 prose-blockquote:px-5 prose-blockquote:not-italic prose-blockquote:text-[#3C4759] prose-blockquote:rounded-r-lg
               first:prose-p:text-lg first:prose-p:text-[#16294D] first:prose-p:font-medium"
-            dangerouslySetInnerHTML={{ __html: post.content_html }}
+            dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(post.content_html ?? "", { USE_PROFILES: { html: true } }) }}
           />
           <div className="mt-12 rounded-2xl border border-[#B4D9DE] bg-[#EAF4F5] p-6">
             <p className="font-heading text-lg font-bold text-[#16294D]">Need this sorted properly?</p>

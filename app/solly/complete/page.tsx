@@ -1,5 +1,9 @@
 import { getSupabaseAdmin } from "@/lib/supabase-admin"
 import Link from "next/link"
+import { hasActiveSollyDocumentPayment, requireSollyConversationAccess } from "@/lib/solly/access"
+
+export const dynamic = "force-dynamic"
+export const revalidate = 0
 
 export const metadata = {
   title: "Documents unlocked | Solly — Solum Safety Consulting",
@@ -12,17 +16,24 @@ export default async function SollyCompletePage({
 }) {
   const { conversation: conversationId } = await searchParams
 
+  const ownsConversation = !!conversationId && await requireSollyConversationAccess(conversationId)
   const supabaseAdmin = getSupabaseAdmin()
-  const sessions =
-    supabaseAdmin && conversationId
+  const candidates =
+    supabaseAdmin && conversationId && ownsConversation
       ? (
           await supabaseAdmin
             .from("form_sessions")
-            .select("id, form_code, status")
+            .select("id, form_code, status, conversation_id, form_purchase_id, solly_entitlement_id")
             .eq("conversation_id", conversationId)
             .eq("status", "delivered")
         ).data ?? []
       : []
+
+  const sessions = []
+  for (const session of candidates) {
+    if (await hasActiveSollyDocumentPayment(session)) sessions.push(session)
+  }
+  const unlocked = ownsConversation && sessions.length > 0
 
   return (
     <main className="flex min-h-screen flex-col items-center bg-[#F6F4EF] px-4 py-16">
@@ -30,16 +41,15 @@ export default async function SollyCompletePage({
         <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-[#C9A84C]/15 text-[#C9A84C]">
           ✓
         </div>
-        <h1 className="text-xl font-semibold text-[#16294D]">Payment confirmed</h1>
+        <h1 className="text-xl font-semibold text-[#16294D]">{unlocked ? "Documents unlocked" : "Document access required"}</h1>
         <p className="mt-2 text-sm text-[#5A6472]">
-          Solly's finished documents are unlocked and ready to download.
+          {unlocked ? "Solly's finished documents are unlocked and ready to download." : "Use the browser where you started this conversation, or verify your contact email with Solly to recover access. An active purchase is required."}
         </p>
 
         <div className="mt-6 space-y-2 text-left">
           {sessions.length === 0 && (
             <p className="rounded-lg border border-[#E4DFD3] bg-[#FAFAF7] px-3 py-3 text-sm text-[#5A6472]">
-              Documents are still being unlocked — refresh this page in a moment. If this persists, contact us and
-              we'll sort it out.
+              No documents with active purchase access are available here. If you have just paid, try refreshing. If this persists, contact us and we'll sort it out.
             </p>
           )}
           {sessions.map((s) => (

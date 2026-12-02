@@ -4,6 +4,7 @@ import { anthropic, SOLLY_MODEL } from "@/lib/solly/anthropic-client"
 import { SOLLY_INTAKE_SYSTEM_PROMPT, SOLLY_WHS_ANALYSIS_FRAMEWORK } from "@/lib/solly/prompts"
 import { checkRateLimit, getClientIdentifier } from "@/lib/solly/rate-limit"
 import { bundles, industryBundles } from "@/lib/catalogue"
+import { isSollySameOrigin, getVerifiedSollyEmail, hasSollySigningSecret, normalizeSollyEmail, requireSollyConversationAccess, setSollyConversationAccess } from "@/lib/solly/access"
 
 type ChatTurn = { role: "user" | "assistant"; content: string }
 
@@ -12,6 +13,7 @@ type IntakeReply =
   | { type: "recommendation"; message: string; codes: string[]; packageCodes: string[] }
 
 export async function POST(request: NextRequest) {
+  if (!isSollySameOrigin(request)) return NextResponse.json({ error: "Same-origin request required." }, { status: 403 })
   try {
     const supabaseAdmin = getSupabaseAdmin()
     if (!supabaseAdmin) {
@@ -24,7 +26,7 @@ export async function POST(request: NextRequest) {
       route: "chat",
       maxRequests: 20,
       windowMinutes: 60,
-      bypassKey: request.headers.get("x-solly-bypass"),
+      bypassKey: request.headers.get("x-solly-bypass") ?? undefined,
     })
     if (!rateLimit.allowed) {
       return NextResponse.json(
@@ -44,6 +46,11 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Missing message." }, { status: 400 })
     }
 
+    if (!hasSollySigningSecret()) return NextResponse.json({ error: "Solly access is temporarily unavailable." }, { status: 503 })
+    if (conversationId && !(await requireSollyConversationAccess(conversationId))) {
+      return NextResponse.json({ error: "Conversation access required. Verify your contact email to recover it." }, { status: 403 })
+    }
+
     // Load or create the conversation.
     let conversation
     if (conversationId) {
@@ -59,7 +66,7 @@ export async function POST(request: NextRequest) {
     } else {
       const { data, error } = await supabaseAdmin
         .from("solly_conversations")
-        .insert({ client_email: clientEmail ?? null, conversation: [], status: "gathering_requirements" })
+        .insert({ client_email: (await getVerifiedSollyEmail()) ?? normalizeSollyEmail(clientEmail), conversation: [], status: "gathering_requirements" })
         .select("*")
         .single()
       if (error || !data) {
@@ -138,12 +145,13 @@ export async function POST(request: NextRequest) {
     })
 
     const toolUse = claudeResponse.content.find(
-      (block): block is { type: "tool_use"; input: Record<string, unknown> } => block.type === "tool_use",
+      (block) => block.type === "tool_use",
     )
 
+    const toolInput = toolUse?.input as Record<string, unknown> | undefined
     let parsed: IntakeReply
-    if (toolUse && typeof toolUse.input.message === "string") {
-      const input = toolUse.input
+    if (toolInput && typeof toolInput.message === "string") {
+      const input = toolInput
       if (input.type === "recommendation") {
         parsed = {
           type: "recommendation",
@@ -194,7 +202,7 @@ export async function POST(request: NextRequest) {
       console.log("[solly] Failed to persist conversation:", updateError.message)
     }
 
-    return NextResponse.json({
+    const response = NextResponse.json({
       conversationId: conversation.id,
       reply: parsed.message,
       type: parsed.type,
@@ -215,6 +223,8 @@ export async function POST(request: NextRequest) {
             })
           : undefined,
     })
+    if (!conversationId) setSollyConversationAccess(response, conversation.id)
+    return response
   } catch (err) {
     console.log("[solly] Chat error:", err instanceof Error ? err.message : err)
     return NextResponse.json({ error: "Solly ran into a problem. Please try again." }, { status: 500 })

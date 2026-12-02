@@ -48,13 +48,16 @@ export async function POST(request: NextRequest) {
 
       let htmlContent: string
       try {
-        const blob = await get(htmlPath, { access: "private" } as any)
-        if (!blob) {
-          results.push({ code: item.code, status: "error_blob_not_found", detail: htmlPath })
+        const blob = await get(htmlPath, { access: "private" })
+        if (!blob || blob.statusCode !== 200 || !blob.stream) {
+          results.push({
+            code: item.code,
+            status: "error_blob_unavailable",
+            detail: `${htmlPath}: ${blob?.statusCode ?? "not found"}`,
+          })
           continue
         }
-        const res = await fetch(blob.url)
-        htmlContent = await res.text()
+        htmlContent = await new Response(blob.stream).text()
       } catch (err) {
         results.push({
           code: item.code,

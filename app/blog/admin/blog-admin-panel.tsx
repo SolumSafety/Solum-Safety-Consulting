@@ -1,6 +1,7 @@
 "use client"
 
 import { useState } from "react"
+import DOMPurify from "isomorphic-dompurify"
 
 type BlogPost = {
   id: string
@@ -12,7 +13,7 @@ type BlogPost = {
   created_at: string
 }
 
-export function BlogAdminPanel({ initialPosts, bypassKey }: { initialPosts: BlogPost[]; bypassKey: string }) {
+export function BlogAdminPanel({ initialPosts }: { initialPosts: BlogPost[] }) {
   const [posts, setPosts] = useState<BlogPost[]>(initialPosts)
   const [topic, setTopic] = useState("")
   const [keyword, setKeyword] = useState("")
@@ -27,7 +28,8 @@ export function BlogAdminPanel({ initialPosts, bypassKey }: { initialPosts: Blog
     try {
       const res = await fetch("/api/blog/generate", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "x-solly-bypass": bypassKey },
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ topic, targetKeyword: keyword || undefined }),
       })
       const data = await res.json()
@@ -48,7 +50,8 @@ export function BlogAdminPanel({ initialPosts, bypassKey }: { initialPosts: Blog
     try {
       const res = await fetch("/api/blog/publish", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "x-solly-bypass": bypassKey },
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ postId, action }),
       })
       const data = await res.json()
@@ -154,7 +157,7 @@ export function BlogAdminPanel({ initialPosts, bypassKey }: { initialPosts: Blog
               {isExpanded && (
                 <div className="mt-4 max-h-96 overflow-y-auto rounded-lg border border-[#E4DFD3] bg-[#FAFAF7] p-4">
                   <p className="mb-2 text-xs text-[#9CA3AF]">{post.meta_description}</p>
-                  <div className="prose prose-sm max-w-none" dangerouslySetInnerHTML={{ __html: post.content_html }} />
+                  <div className="prose prose-sm max-w-none" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(post.content_html ?? "", { USE_PROFILES: { html: true } }) }} />
                 </div>
               )}
             </div>

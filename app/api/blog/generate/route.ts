@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { anthropic, SOLLY_MODEL } from "@/lib/solly/anthropic-client"
 import { getSupabaseAdmin } from "@/lib/supabase-admin"
+import { hasBlogAdminAccess } from "@/lib/blog-admin"
 
 const BLOG_SYSTEM_PROMPT = `You write SEO-focused blog articles for Solum Safety Consulting, an Australian
 WHS (Work Health and Safety) consultancy that sells WHS templates, forms, and offers an AI
@@ -32,9 +33,7 @@ RULES:
   or after, no markdown code fences.`
 
 export async function POST(request: NextRequest) {
-  const bypassKey = request.headers.get("x-solly-bypass")
-  const expected = process.env.ADMIN_REVIEW_KEY
-  if (!expected || bypassKey !== expected) {
+  if (!hasBlogAdminAccess(request)) {
     return NextResponse.json({ error: "Not authorized." }, { status: 401 })
   }
 

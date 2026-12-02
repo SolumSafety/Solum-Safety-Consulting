@@ -26,7 +26,7 @@ function load(relative, mocks = {}, env = {}) {
 function check(value, expected) { assert.equal(value, expected); assertions++ }
 const next = { NextResponse: { json: (body, options = {}) => ({ body, status: options.status ?? 200 }) } }
 const sample = {
-  id: 'cs_live_offline_test', mode: 'payment', livemode: true, payment_status: 'paid',
+  id: 'cs_live_offline_test', mode: 'payment', status: 'complete', livemode: true, payment_status: 'paid',
   metadata: { productCode: 'WHSGA-T2' }, amount_total: 132000, currency: 'aud', created: 1700000000,
   customer_details: { email: 'buyer@example.test', name: '<Buyer>', phone: null },
 }
@@ -114,7 +114,12 @@ async function main() {
   updateError = false
   current = { ...structuredClone(sample), payment_status: 'no_payment_required', amount_total: 0 }
   await purchase.notifyPaidPurchase(current)
-  check(current.metadata.solum_owner_notification_id, undefined)
+  // Intentional correction: completed 100% promotions notify the owner too.
+  check(current.metadata.solum_owner_notification_id, 'purchase_offline')
+  check(purchaseMessage.text.includes('0.00'), true)
+  check(purchaseMessage.idempotencyKey, 'purchase-owner/cs_live_offline_test')
+  await purchase.notifyPaidPurchase(current)
+  check(current.metadata.productCode, 'WHSGA-T2')
 
   let event = { type: 'checkout.session.completed', data: { object: sample } }
   let invalidSignature = false
@@ -124,10 +129,10 @@ async function main() {
     'next/server': next,
     'next/headers': { headers: async () => ({ get: () => 'offline-signature' }) },
     stripe: function Stripe() {},
-    '@/lib/stripe': { stripe: { webhooks: { constructEvent: () => { if (invalidSignature) throw new Error('Invalid signature'); return event } } } },
+    '@/lib/stripe': { stripe: { webhooks: { constructEvent: () => { if (invalidSignature) throw new Error('Invalid signature'); return event } }, checkout: { sessions: { listLineItems: async () => ({ data: [], has_more: false }) } } } },
     '@/lib/supabase-admin': { getSupabaseAdmin: () => null },
     '@/lib/checkout': { decodeCodesFromMetadata: () => [] },
-    '@/lib/solly-entitlement': { SOLLY_PACKAGE_SKU: 'PACKAGE' },
+    '@/lib/solly-entitlement': { SOLLY_PACKAGE_SKU: 'PACKAGE', grantSollyEntitlementIfPurchased: async () => {} },
     '@/lib/purchase-notifications': { notifyPaidPurchase: async () => { webhookNotifications++; if (failedNotification) throw new Error('Email failed') } },
   }, { STRIPE_WEBHOOK_SECRET: 'offline-only' })
   const request = { text: async () => '{}' }
@@ -141,17 +146,17 @@ async function main() {
   check((await webhook.POST(request)).status, 400)
 
   // Exercise the real fulfilment helpers: notification failure -> refund -> retry.
-  const records = { solly_entitlements: [], form_purchases: [], form_sessions: [], solly_conversations: [], solly_credit_purchases: [] }
+  const records = { solly_entitlements: [], form_purchases: [], form_sessions: [{ id: 'doc', conversation_id: 'conv_offline', form_code: 'DOC' }], solly_conversations: [{ id: 'conv_offline' }], solly_credit_purchases: [] }
   let unlockUpdates = 0
   const supabase = { from(table) {
-    let mode = 'select', values, conflict, ignored = false, inserted = false
+    let mode = 'select', values, conflict, ignored = false, inserted = false, single = false
     const filters = []
     const query = {
       upsert(row, options) { mode = 'upsert'; values = row; conflict = options.onConflict; ignored = !!options.ignoreDuplicates; return query },
       update(row) { mode = 'update'; values = row; return query },
       select() { return query },
       eq(key, value) { filters.push([key, value]); return query },
-      async maybeSingle() { return execute() },
+      async maybeSingle() { single = true; return execute() },
       then(resolve, reject) { return Promise.resolve(execute()).then(resolve, reject) },
     }
     function execute() {
@@ -170,10 +175,11 @@ async function main() {
         for (const row of matches) Object.assign(row, values)
         if (table === 'form_sessions') unlockUpdates++
       }
-      return { data: matches[0] ?? null, error: null }
+      return { data: single ? matches[0] ?? null : matches, error: null }
     }
     return query
   } }
+  const entitlement = load('lib/solly-entitlement.ts', { './supabase-admin': { getSupabaseAdmin: () => supabase } })
   const paid = { ...structuredClone(sample), payment_intent: 'pi_offline', metadata: { productCode: 'PACKAGE', conversationId: 'conv_offline', codes: 'DOC' } }
   let replayEvent = { type: 'checkout.session.completed', data: { object: paid } }
   let replayEmailError = true
@@ -181,17 +187,18 @@ async function main() {
     'next/server': next,
     'next/headers': { headers: async () => ({ get: () => 'offline-signature' }) },
     stripe: function Stripe() {},
-    '@/lib/stripe': { stripe: { webhooks: { constructEvent: () => replayEvent }, checkout: { sessions: { list: async () => ({ data: [paid] }) } } } },
+    '@/lib/stripe': { stripe: { webhooks: { constructEvent: () => replayEvent }, checkout: { sessions: { list: async () => ({ data: [paid], has_more: false }), listLineItems: async () => ({ data: [], has_more: false }) } } } },
     '@/lib/supabase-admin': { getSupabaseAdmin: () => supabase },
-    '@/lib/checkout': { decodeCodesFromMetadata: () => ['PACKAGE'] },
-    '@/lib/solly-entitlement': { SOLLY_PACKAGE_SKU: 'PACKAGE' },
+    '@/lib/checkout': { decodeCodesFromMetadata: () => [entitlement.SOLLY_PACKAGE_SKU] },
+    '@/lib/solly-entitlement': entitlement,
     '@/lib/purchase-notifications': { notifyPaidPurchase: async () => { if (replayEmailError) throw new Error('Email failed') } },
   }, { STRIPE_WEBHOOK_SECRET: 'offline-only' })
   check((await replay.POST(request)).status, 500)
   check(records.solly_entitlements[0].status, 'paid')
   check(records.form_purchases[0].status, 'paid')
   const initialUnlockUpdates = unlockUpdates
-  replayEvent = { type: 'charge.refunded', data: { object: { payment_intent: 'pi_offline' } } }
+  // A full refund needs its actual amounts; missing/partial amounts no longer revoke.
+  replayEvent = { type: 'charge.refunded', data: { object: { payment_intent: 'pi_offline', amount: 132000, amount_refunded: 132000 } } }
   check((await replay.POST(request)).status, 200)
   check(records.solly_entitlements[0].status, 'refunded')
   check(records.form_purchases[0].status, 'refunded')

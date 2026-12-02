@@ -55,7 +55,7 @@ export default async function BlogAdminPage({
       <div className="mx-auto max-w-4xl">
         <h1 className="text-2xl font-semibold text-[#16294D]">Blog Admin</h1>
         <p className="mt-1 text-sm text-[#5A6472]">Generate SEO articles, review, and publish.</p>
-        <BlogAdminPanel initialPosts={posts ?? []} bypassKey={key ?? ""} />
+        <BlogAdminPanel initialPosts={posts ?? []} />
       </div>
     </main>
   )

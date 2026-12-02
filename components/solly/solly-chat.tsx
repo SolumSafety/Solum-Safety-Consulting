@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react"
 import Image from "next/image"
+import SollyAccess from "@/components/solly/solly-access"
 import DOMPurify from "isomorphic-dompurify"
 import { Send, FileCheck2, Lock, Unlock, Loader2, ShieldCheck, ShoppingBag, Camera, Mic, MicOff, AlertTriangle, ArrowLeft } from "lucide-react"
 
@@ -53,8 +54,8 @@ const SANITIZE_CONFIG = {
   ALLOWED_ATTR: ["href", "class", "target", "rel"],
 }
 
-export default function SollyChat({ clientEmail: initialEmail }: { clientEmail?: string }) {
-  const [messages, setMessages] = useState<ChatMessage[]>([
+export default function SollyChat({ clientEmail: initialEmail, initialConversation }: { clientEmail?: string; initialConversation?: { id: string; conversation: ChatMessage[]; recommended_form_codes: string[] } }) {
+  const [messages, setMessages] = useState<ChatMessage[]>(initialConversation?.conversation?.length ? initialConversation.conversation : [
     {
       role: "assistant",
       content:
@@ -62,16 +63,17 @@ export default function SollyChat({ clientEmail: initialEmail }: { clientEmail?:
     },
   ])
   const [input, setInput] = useState("")
-  const [conversationId, setConversationId] = useState<string | null>(null)
-  const [phase, setPhase] = useState<Phase>("intake")
-  const [recommendedCodes, setRecommendedCodes] = useState<string[]>([])
-  const [recommendedForms, setRecommendedForms] = useState<{ code: string; title: string }[]>([])
+  const [conversationId, setConversationId] = useState<string | null>(initialConversation?.id ?? null)
+  const [phase, setPhase] = useState<Phase>(initialConversation?.recommended_form_codes?.length ? "recommended" : "intake")
+  const [recommendedCodes, setRecommendedCodes] = useState<string[]>(initialConversation?.recommended_form_codes ?? [])
+  const [recommendedForms, setRecommendedForms] = useState<{ code: string; title: string }[]>((initialConversation?.recommended_form_codes ?? []).map((code) => ({ code, title: code })))
   const [recommendedPackages, setRecommendedPackages] = useState<{ code: string; name: string }[]>([])
-  const [selectedCodes, setSelectedCodes] = useState<Set<string>>(new Set())
+  const [selectedCodes, setSelectedCodes] = useState<Set<string>>(new Set(initialConversation?.recommended_form_codes ?? []))
   const [drafts, setDrafts] = useState<DraftResult[]>([])
   const [activeDraftCode, setActiveDraftCode] = useState<string | null>(null)
   const [unlockedDocs, setUnlockedDocs] = useState<UnlockedDoc[]>([])
   const [email, setEmail] = useState(initialEmail ?? "")
+  const [verifiedEmail, setVerifiedEmail] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [bundleUpsell, setBundleUpsell] = useState<string | null>(null)
@@ -179,7 +181,7 @@ export default function SollyChat({ clientEmail: initialEmail }: { clientEmail?:
           "Content-Type": "application/json",
           ...(bypassKey ? { "x-solly-bypass": bypassKey } : {}),
         },
-        body: JSON.stringify({ conversationId, imageBase64: base64, mediaType, email: email || undefined }),
+        body: JSON.stringify({ conversationId, imageBase64: base64, mediaType }),
       })
       const data = await res.json()
       if (!res.ok) {
@@ -311,7 +313,7 @@ export default function SollyChat({ clientEmail: initialEmail }: { clientEmail?:
           "Content-Type": "application/json",
           ...(bypassKey ? { "x-solly-bypass": bypassKey } : {}),
         },
-        body: JSON.stringify({ conversationId, email: email || undefined }),
+        body: JSON.stringify({ conversationId }),
       })
       const draftData = await draftRes.json()
       if (!draftRes.ok) {
@@ -319,6 +321,10 @@ export default function SollyChat({ clientEmail: initialEmail }: { clientEmail?:
         throw new Error(draftData.error ?? "Solly could not complete the draft.")
       }
 
+      if (draftData.alreadyDelivered) {
+        window.location.href = `/solly/complete?conversation=${encodeURIComponent(conversationId)}`
+        return
+      }
       setDrafts(draftData.drafts ?? [])
       setActiveDraftCode(draftData.drafts?.[0]?.formCode ?? null)
       setPhase("ready_for_purchase")
@@ -333,7 +339,7 @@ export default function SollyChat({ clientEmail: initialEmail }: { clientEmail?:
   async function finalize() {
     if (!conversationId) return
     if (!email) {
-      setErrorMsg("Enter your email so Solly can check your access first.")
+      setErrorMsg("Enter a contact email for one-off checkout, or verify your purchase email above for bundle access.")
       return
     }
     setBusy(true)
@@ -366,8 +372,8 @@ export default function SollyChat({ clientEmail: initialEmail }: { clientEmail?:
   }
 
   async function buyCredits() {
-    if (!email) {
-      setErrorMsg("Enter your email above so we know whose account to credit.")
+    if (!verifiedEmail) {
+      setErrorMsg("Verify your purchase email above before buying or using credits.")
       return
     }
     setBuyingCredits(true)
@@ -376,7 +382,7 @@ export default function SollyChat({ clientEmail: initialEmail }: { clientEmail?:
       const res = await fetch("/api/solly/credits/checkout", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email }),
+        body: JSON.stringify({ email: verifiedEmail }),
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error ?? "Could not start checkout.")
@@ -447,6 +453,13 @@ export default function SollyChat({ clientEmail: initialEmail }: { clientEmail?:
 
       {/* Message list */}
       <div ref={scrollRef} className="flex-1 space-y-4 overflow-y-auto px-5 py-5">
+        <SollyAccess onVerified={(identity) => {
+          setVerifiedEmail(identity)
+          if (identity) {
+            setEmail(identity)
+            if (!conversationId && new URLSearchParams(window.location.search).get("conversation")) window.location.reload()
+          }
+        }} />
         {messages.map((m, i) => (
           <MessageBubble key={i} message={m} />
         ))}
@@ -542,7 +555,7 @@ export default function SollyChat({ clientEmail: initialEmail }: { clientEmail?:
               />
               <button
                 onClick={buyCredits}
-                disabled={buyingCredits || !email}
+                disabled={buyingCredits || !verifiedEmail}
                 className="rounded-full bg-[#C9A84C] px-4 py-2 text-sm font-semibold text-[#16294D] transition hover:brightness-95 disabled:opacity-40"
               >
                 {buyingCredits ? "Starting checkout…" : "Get 10 more drafts — $10"}
@@ -569,7 +582,7 @@ export default function SollyChat({ clientEmail: initialEmail }: { clientEmail?:
           <input
             ref={logoInputRef}
             type="file"
-            accept="image/png,image/jpeg,image/webp,image/svg+xml"
+            accept="image/png,image/jpeg,image/webp"
             className="hidden"
             onChange={(e) => {
               const file = e.target.files?.[0]
@@ -842,7 +855,7 @@ function DraftPreviewPanel({
         </button>
       </div>
       <p className="mt-2 text-center text-[11px] text-[#9CA3AF]">
-        Already own the SolumWHS package? Enter the same email — it unlocks free, automatically.
+        Already own the SolumWHS package? Verify your purchase email above to unlock with your bundle. One-off checkout does not require sign-in.
       </p>
     </div>
   )

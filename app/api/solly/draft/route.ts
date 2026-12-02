@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from "@/lib/supabase-admin"
 import { anthropic, SOLLY_MODEL } from "@/lib/solly/anthropic-client"
 import { SOLLY_DRAFT_SYSTEM_PROMPT } from "@/lib/solly/prompts"
 import { checkRateLimit, getClientIdentifier } from "@/lib/solly/rate-limit"
+import { isSollySameOrigin, getVerifiedSollyEmail, requireSollyConversationAccess } from "@/lib/solly/access"
 
 function applyWatermark(html: string): string {
   const watermarkStyle = `
@@ -39,16 +40,19 @@ const FINAL_DISCLAIMER = `
   </div>`
 
 export async function POST(request: NextRequest) {
+  if (!isSollySameOrigin(request)) return NextResponse.json({ error: "Same-origin request required." }, { status: 403 })
   try {
     const supabaseAdmin = getSupabaseAdmin()
     if (!supabaseAdmin) {
       return NextResponse.json({ error: "Solly is temporarily unavailable. Please try again shortly." }, { status: 503 })
     }
 
-    const { conversationId, email } = (await request.json()) as { conversationId: string; email?: string }
+    const { conversationId } = (await request.json()) as { conversationId: string }
     if (!conversationId) {
       return NextResponse.json({ error: "Missing conversationId." }, { status: 400 })
     }
+
+    if (!(await requireSollyConversationAccess(conversationId))) return NextResponse.json({ error: "Conversation access required." }, { status: 403 })
 
     const { data: conversation, error: convError } = await supabaseAdmin
       .from("solly_conversations")
@@ -60,33 +64,41 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Conversation not found." }, { status: 404 })
     }
 
-    // If an email was supplied and the conversation doesn't have one yet
-    // (e.g. a client just purchased credits before ever reaching the
-    // finalize step), attach it now so credits can be recognized.
-    if (email && !conversation.client_email) {
-      await supabaseAdmin.from("solly_conversations").update({ client_email: email }).eq("id", conversationId)
-      conversation.client_email = email
+    const { data: sessions, error: sessionsError } = await supabaseAdmin
+      .from("form_sessions")
+      .select("*")
+      .eq("conversation_id", conversationId)
+
+    if (sessionsError || !sessions) {
+      return NextResponse.json({ error: "Could not load draft sessions." }, { status: 500 })
     }
+    // A replay of an already delivered conversation must spend neither credits nor AI.
+    if (sessions.length > 0 && sessions.every((session) => session.status === "delivered")) {
+      return NextResponse.json({ conversationId, drafts: [], alreadyDelivered: true })
+    }
+    if (sessions.length === 0) return NextResponse.json({ error: "No confirmed draft sessions." }, { status: 400 })
+    const verifiedEmail = await getVerifiedSollyEmail()
 
     // Paying clients (topped-up credits) skip the free IP-based limit
     // entirely — a credit is consumed instead. Falls back to the IP limit
     // if they have none.
     let usedCredit = false
-    if (conversation.client_email) {
+    if (verifiedEmail) {
       const { data: creditRow } = await supabaseAdmin
         .from("solly_credits")
         .select("credits_remaining")
-        .eq("email", conversation.client_email)
+        .eq("email", verifiedEmail)
         .maybeSingle()
 
       if (creditRow && creditRow.credits_remaining > 0) {
-        const { error: decrementError } = await supabaseAdmin
+        const { data: decremented, error: decrementError } = await supabaseAdmin
           .from("solly_credits")
           .update({ credits_remaining: creditRow.credits_remaining - 1, updated_at: new Date().toISOString() })
-          .eq("email", conversation.client_email)
+          .eq("email", verifiedEmail)
           .eq("credits_remaining", creditRow.credits_remaining) // optimistic lock, avoids double-spend races
+          .select("email")
 
-        if (!decrementError) usedCredit = true
+        if (!decrementError && decremented && decremented.length > 0) usedCredit = true
       }
     }
 
@@ -97,7 +109,7 @@ export async function POST(request: NextRequest) {
         route: "draft",
         maxRequests: 8,
         windowMinutes: 60,
-        bypassKey: request.headers.get("x-solly-bypass"),
+        bypassKey: request.headers.get("x-solly-bypass") ?? undefined,
       })
       if (!rateLimit.allowed) {
         return NextResponse.json(
@@ -114,15 +126,7 @@ export async function POST(request: NextRequest) {
       .from("solly_conversations")
       .update({ status: "drafting", updated_at: new Date().toISOString() })
       .eq("id", conversationId)
-
-    const { data: sessions, error: sessionsError } = await supabaseAdmin
-      .from("form_sessions")
-      .select("*")
-      .eq("conversation_id", conversationId)
-
-    if (sessionsError || !sessions) {
-      return NextResponse.json({ error: "Could not load draft sessions." }, { status: 500 })
-    }
+      .neq("status", "completed")
 
     const transcriptText = (conversation.conversation ?? [])
       .map((t: { role: string; content: string }) => `${t.role.toUpperCase()}: ${t.content}`)
@@ -130,6 +134,7 @@ export async function POST(request: NextRequest) {
 
     const results = []
     for (const session of sessions) {
+      if (session.status === "delivered") continue
       const { data: template, error: templateError } = await supabaseAdmin
         .from("forms_library")
         .select("code, title, html_content, applicable_jurisdictions, applicable_legislation")
@@ -174,7 +179,7 @@ export async function POST(request: NextRequest) {
       const previewHtml = applyWatermark(filledHtml)
       const finalHtmlWithDisclaimer = `${filledHtml}${FINAL_DISCLAIMER}`
 
-      const { error: updateError } = await supabaseAdmin
+      const { data: saved, error: updateError } = await supabaseAdmin
         .from("form_sessions")
         .update({
           preview_html: previewHtml,
@@ -184,9 +189,11 @@ export async function POST(request: NextRequest) {
           updated_at: new Date().toISOString(),
         })
         .eq("id", session.id)
+        .neq("status", "delivered")
+        .select("id")
 
-      if (updateError) {
-        console.log("[solly] Failed to save draft for", session.form_code, updateError.message)
+      if (updateError || !saved?.length) {
+        console.log("[solly] Failed to save draft for", session.form_code, updateError?.message)
         continue
       }
 
@@ -197,6 +204,7 @@ export async function POST(request: NextRequest) {
       .from("solly_conversations")
       .update({ status: "ready_for_purchase", updated_at: new Date().toISOString() })
       .eq("id", conversationId)
+      .neq("status", "completed")
 
     return NextResponse.json({ conversationId, drafts: results })
   } catch (err) {

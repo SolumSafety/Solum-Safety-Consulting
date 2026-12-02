@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from "@/lib/supabase-admin"
 import { anthropic, SOLLY_MODEL } from "@/lib/solly/anthropic-client"
 import { checkRateLimit, getClientIdentifier } from "@/lib/solly/rate-limit"
 import { bundles, industryBundles } from "@/lib/catalogue"
+import { isSollySameOrigin, getVerifiedSollyEmail, hasSollySigningSecret, normalizeSollyEmail, requireSollyConversationAccess, setSollyConversationAccess } from "@/lib/solly/access"
 
 const PHOTO_ANALYSIS_PROMPT = `You are Solly, the WHS Agent for Solum Safety Consulting. A client has uploaded a
 photo of their worksite and wants you to identify visible WHS hazards.
@@ -26,6 +27,7 @@ RULES:
 - You must respond using the respond_to_photo_analysis tool.`
 
 export async function POST(request: NextRequest) {
+  if (!isSollySameOrigin(request)) return NextResponse.json({ error: "Same-origin request required." }, { status: 403 })
   try {
     const supabaseAdmin = getSupabaseAdmin()
     if (!supabaseAdmin) {
@@ -50,25 +52,36 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Image is too large. Please use a smaller photo." }, { status: 400 })
     }
 
+    if (!hasSollySigningSecret()) return NextResponse.json({ error: "Solly access is temporarily unavailable." }, { status: 503 })
+    const verifiedEmail = await getVerifiedSollyEmail()
+    let conversation
+    if (conversationId) {
+      if (!(await requireSollyConversationAccess(conversationId))) return NextResponse.json({ error: "Conversation access required." }, { status: 403 })
+      const { data, error } = await supabaseAdmin.from("solly_conversations").select("*").eq("id", conversationId).single()
+      if (error || !data) return NextResponse.json({ error: "Conversation not found." }, { status: 404 })
+      conversation = data
+    }
+
     // Paying clients (topped-up credits) skip the free IP-based limit
     // entirely — a credit is consumed instead, same pool as drafts. Falls
     // back to the IP limit if they have none.
     let usedCredit = false
-    if (email) {
+    if (verifiedEmail) {
       const { data: creditRow } = await supabaseAdmin
         .from("solly_credits")
         .select("credits_remaining")
-        .eq("email", email)
+        .eq("email", verifiedEmail)
         .maybeSingle()
 
       if (creditRow && creditRow.credits_remaining > 0) {
-        const { error: decrementError } = await supabaseAdmin
+        const { data: decremented, error: decrementError } = await supabaseAdmin
           .from("solly_credits")
           .update({ credits_remaining: creditRow.credits_remaining - 1, updated_at: new Date().toISOString() })
-          .eq("email", email)
+          .eq("email", verifiedEmail)
           .eq("credits_remaining", creditRow.credits_remaining) // optimistic lock, avoids double-spend races
+          .select("email")
 
-        if (!decrementError) usedCredit = true
+        if (!decrementError && decremented && decremented.length > 0) usedCredit = true
       }
     }
 
@@ -79,7 +92,7 @@ export async function POST(request: NextRequest) {
         route: "photo",
         maxRequests: 5,
         windowMinutes: 60,
-        bypassKey: request.headers.get("x-solly-bypass"),
+        bypassKey: request.headers.get("x-solly-bypass") ?? undefined,
       })
       if (!rateLimit.allowed) {
         return NextResponse.json(
@@ -92,23 +105,12 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    let conversation
-    if (conversationId) {
-      const { data } = await supabaseAdmin.from("solly_conversations").select("*").eq("id", conversationId).single()
-      conversation = data
-    }
     if (!conversation) {
-      const { data, error } = await supabaseAdmin
-        .from("solly_conversations")
-        .insert({ conversation: [], status: "gathering_requirements", client_email: email ?? null })
-        .select("*")
-        .single()
+      const { data, error } = await supabaseAdmin.from("solly_conversations")
+        .insert({ conversation: [], status: "gathering_requirements", client_email: verifiedEmail ?? normalizeSollyEmail(email) })
+        .select("*").single()
       if (error || !data) return NextResponse.json({ error: "Could not start conversation." }, { status: 500 })
       conversation = data
-    }
-    if (email && !conversation.client_email) {
-      await supabaseAdmin.from("solly_conversations").update({ client_email: email }).eq("id", conversation.id)
-      conversation.client_email = email
     }
 
     const { data: forms } = await supabaseAdmin
@@ -168,21 +170,22 @@ export async function POST(request: NextRequest) {
     })
 
     const toolUse = claudeResponse.content.find(
-      (b): b is { type: "tool_use"; input: Record<string, unknown> } => b.type === "tool_use",
+      (b) => b.type === "tool_use",
     )
 
-    if (!toolUse) {
+    const toolInput = toolUse?.input as Record<string, unknown> | undefined
+    if (!toolInput) {
       return NextResponse.json({ error: "Solly could not analyse this photo. Please try again." }, { status: 500 })
     }
 
-    const hazards = Array.isArray(toolUse.input.hazards) ? toolUse.input.hazards : []
-    const message = typeof toolUse.input.message === "string" ? toolUse.input.message : "Here's what I found."
+    const hazards = Array.isArray(toolInput.hazards) ? toolInput.hazards : []
+    const message = typeof toolInput.message === "string" ? toolInput.message : "Here's what I found."
 
     const validFormCodes = new Set((forms ?? []).map((f) => f.code))
     const validPackageCodes = new Set([...bundles.map((b) => b.code), ...industryBundles.map((i) => i.code)])
-    const codes = Array.isArray(toolUse.input.codes) ? (toolUse.input.codes as string[]).filter((c) => validFormCodes.has(c)) : []
-    const packageCodes = Array.isArray(toolUse.input.packageCodes)
-      ? (toolUse.input.packageCodes as string[]).filter((c) => validPackageCodes.has(c))
+    const codes = Array.isArray(toolInput.codes) ? (toolInput.codes as string[]).filter((c) => validFormCodes.has(c)) : []
+    const packageCodes = Array.isArray(toolInput.packageCodes)
+      ? (toolInput.packageCodes as string[]).filter((c) => validPackageCodes.has(c))
       : []
 
     const transcript = conversation.conversation ?? []
@@ -199,7 +202,7 @@ export async function POST(request: NextRequest) {
       })
       .eq("id", conversation.id)
 
-    return NextResponse.json({
+    const response = NextResponse.json({
       conversationId: conversation.id,
       reply: message,
       hazards,
@@ -214,6 +217,8 @@ export async function POST(request: NextRequest) {
         return { code, name: bundle?.name ?? industry?.name ?? code }
       }),
     })
+    if (!conversationId) setSollyConversationAccess(response, conversation.id)
+    return response
   } catch (err) {
     console.log("[solly] Photo analysis error:", err instanceof Error ? err.message : err)
     return NextResponse.json({ error: "Could not analyse this photo. Please try again." }, { status: 500 })

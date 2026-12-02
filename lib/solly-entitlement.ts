@@ -4,13 +4,9 @@ import { getSupabaseAdmin } from "./supabase-admin"
 export const SOLLY_PACKAGE_SKU = "SLMPKG-WHS-Bundle-001"
 
 /**
- * Grants (or re-confirms) Solly WHS Agent access for a buyer who has paid
- * for the SolumWHS package. No-ops if the SLMPKG code isn't part of this
- * purchase.
- *
- * Safe to call more than once for the same Stripe session — upserts on
- * stripe_session_id, so a buyer revisiting the download page within the
- * 7-day window won't create duplicate entitlement rows.
+ * Grants Solly WHS Agent access only when the SolumWHS package was purchased.
+ * A session's first recorded status is preserved, including refund tombstones.
+ * Database/configuration failures throw so webhook fulfilment can be retried.
  */
 export async function grantSollyEntitlementIfPurchased(params: {
   codes: string[]
@@ -18,45 +14,26 @@ export async function grantSollyEntitlementIfPurchased(params: {
   stripeSessionId: string
   stripePaymentIntent?: string | null
 }): Promise<void> {
-  const { codes, email, stripeSessionId, stripePaymentIntent } = params
-
+  const { codes, stripeSessionId, stripePaymentIntent } = params
   if (!codes.includes(SOLLY_PACKAGE_SKU)) return
-
-  if (!email) {
-    console.log(
-      "[v0] Solly entitlement: no buyer email on session",
-      stripeSessionId,
-      "— skipping grant. Check that Stripe Checkout is collecting customer email.",
-    )
-    return
+  const email = params.email?.trim().toLowerCase() ?? ""
+  if (email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error("Package purchase has no valid buyer email")
   }
-
-  const supabaseAdmin = getSupabaseAdmin()
-  if (!supabaseAdmin) {
-    console.log(
-      "[v0] Solly entitlement: Supabase not configured — skipping grant for",
-      email,
-      "on session",
-      stripeSessionId,
-      ". Backfill this entitlement once env vars are set.",
-    )
-    return
-  }
-
-  const { error } = await supabaseAdmin.from("solly_entitlements").upsert(
-    {
-      email,
-      product_sku: SOLLY_PACKAGE_SKU,
-      status: "paid",
-      stripe_session_id: stripeSessionId,
-      stripe_payment_intent: stripePaymentIntent ?? null,
-    },
-    { onConflict: "stripe_session_id" },
-  )
-
-  if (error) {
-    // Don't fail the download response over this — the buyer already paid
-    // and is owed their files. Log loudly so it's visible in Vercel logs.
-    console.log("[v0] Failed to grant Solly entitlement:", error.message)
-  }
+  const database = getSupabaseAdmin()
+  if (!database) throw new Error("Entitlement database is not configured")
+  const { data: created, error } = await database.from("solly_entitlements").upsert({
+    email,
+    product_sku: SOLLY_PACKAGE_SKU,
+    status: "paid",
+    stripe_session_id: stripeSessionId,
+    stripe_payment_intent: stripePaymentIntent ?? null,
+  }, { onConflict: "stripe_session_id", ignoreDuplicates: true }).select("id,status").maybeSingle()
+  if (error) throw new Error(`Could not grant Solly entitlement: ${error.message}`)
+  if (created) return
+  const { data: existing, error: lookupError } = await database.from("solly_entitlements")
+    .select("id,status").eq("stripe_session_id", stripeSessionId).maybeSingle()
+  if (lookupError) throw new Error(`Could not check Solly entitlement: ${lookupError.message}`)
+  if (!existing) throw new Error("Entitlement was not recorded")
+  // Paid duplicates and refunded/revoked purchases are all legitimate no-ops.
 }

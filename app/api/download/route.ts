@@ -26,9 +26,24 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: "Invalid or unknown purchase session." }, { status: 403 })
     }
 
-    // Only a genuinely paid session unlocks the files.
-    if (session.payment_status !== "paid") {
+    // Completed payment-mode checkouts include valid 100% promotion orders.
+    if (session.mode !== "payment" || session.status !== "complete" ||
+        (session.payment_status !== "paid" && session.payment_status !== "no_payment_required")) {
       return NextResponse.json({ error: "Payment not verified." }, { status: 403 })
+    }
+
+    // Stripe leaves a Checkout Session paid after a refund. Check the actual
+    // charge before serving files or attempting an entitlement grant. Lookup
+    // failures propagate rather than silently restoring refunded access.
+    const paymentIntentId = typeof session.payment_intent === "string"
+      ? session.payment_intent : session.payment_intent?.id
+    if (paymentIntentId) {
+      const intent = await stripe.paymentIntents.retrieve(paymentIntentId, { expand: ["latest_charge"] })
+      const charge = typeof intent.latest_charge === "string"
+        ? await stripe.charges.retrieve(intent.latest_charge) : intent.latest_charge
+      if (charge && (charge.disputed || (charge.amount > 0 && charge.amount_refunded >= charge.amount))) {
+        return NextResponse.json({ error: "Purchase is no longer active." }, { status: 403 })
+      }
     }
 
     // Enforce the download window.
@@ -47,22 +62,14 @@ export async function GET(request: NextRequest) {
 
     // If this purchase included the SolumWHS package, grant the buyer
     // access to Solly (the AI WHS Agent) in the assessment platform.
-    // Fully non-blocking for the download itself — the buyer has paid and is
-    // owed their files, so a failure here must never surface as an error.
-    try {
-      await grantSollyEntitlementIfPurchased({
-        codes,
-        email: session.customer_details?.email ?? session.customer_email ?? null,
-        stripeSessionId: session.id,
-        stripePaymentIntent:
-          typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id,
-      })
-    } catch (grantError) {
-      console.log(
-        "[v0] Solly entitlement grant threw (download continues):",
-        grantError instanceof Error ? grantError.message : String(grantError),
-      )
-    }
+    // The helper ignores refunded duplicates, and critical failures surface
+    // as a retryable error instead of being silently acknowledged.
+    await grantSollyEntitlementIfPurchased({
+      codes,
+      email: session.customer_details?.email ?? session.customer_email ?? null,
+      stripeSessionId: session.id,
+      stripePaymentIntent: paymentIntentId,
+    })
 
     // The requested file MUST belong to one of the purchased products.
     const unlockedFiles = new Set(codes.flatMap((c) => getProduct(c)?.files ?? []))

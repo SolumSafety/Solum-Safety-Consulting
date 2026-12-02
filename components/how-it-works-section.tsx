@@ -74,7 +74,7 @@ export function HowItWorksSection() {
               </p>
             </div>
             <Link
-              href="#what-we-do"
+              href="#services"
               className="inline-flex items-center gap-2 font-semibold text-accent transition-colors hover:text-primary-foreground"
             >
               See how we work

@@ -37,7 +37,7 @@ export async function POST(request: NextRequest) {
       route: "translate",
       maxRequests: 15,
       windowMinutes: 60,
-      bypassKey: request.headers.get("x-solly-bypass"),
+      bypassKey: request.headers.get("x-solly-bypass") ?? undefined,
     })
     if (!rateLimit.allowed) {
       return NextResponse.json(

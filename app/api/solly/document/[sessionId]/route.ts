@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server"
 import { getSupabaseAdmin } from "@/lib/supabase-admin"
+import { hasActiveSollyDocumentPayment, requireSollyConversationAccess } from "@/lib/solly/access"
+
+export const dynamic = "force-dynamic"
 
 export async function GET(request: NextRequest, { params }: { params: Promise<{ sessionId: string }> }) {
   const { sessionId } = await params
@@ -11,7 +14,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 
   const { data: session, error } = await supabaseAdmin
     .from("form_sessions")
-    .select("form_code, final_html, status")
+    .select("form_code, final_html, status, conversation_id, form_purchase_id, solly_entitlement_id")
     .eq("id", sessionId)
     .single()
 
@@ -19,10 +22,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     return NextResponse.json({ error: "Document not found." }, { status: 404 })
   }
 
-  // The one gate that actually matters: only a delivered session releases
-  // the clean (unwatermarked) final_html. Everything else — entitlement
-  // checks, payment verification — has already happened by this point in
-  // the flow; this route just enforces the final state.
+  if (!(await requireSollyConversationAccess(session.conversation_id)) || !(await hasActiveSollyDocumentPayment(session))) {
+    return NextResponse.json({ error: "Document access requires ownership and an active purchase." }, { status: 403 })
+  }
+
   if (session.status !== "delivered" || !session.final_html) {
     return NextResponse.json({ error: "This document hasn't been unlocked yet." }, { status: 403 })
   }

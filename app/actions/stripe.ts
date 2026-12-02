@@ -1,5 +1,4 @@
 "use server"
-import { headers } from "next/headers"
 import type Stripe from "stripe"
 import { stripe } from "@/lib/stripe"
 import { getProduct, isPurchasable } from "@/lib/products"
@@ -17,12 +16,15 @@ export async function checkPromoCode(
   if (result.valid) return { valid: true, label: result.label }
   return { valid: false, error: result.error }
 }
-async function getOrigin() {
-  const headersList = await headers()
-  return (
-    headersList.get("origin") ??
-    (headersList.get("host") ? `https://${headersList.get("host")}` : "")
-  )
+function getSiteOrigin() {
+  const fallback = "https://www.solumsafetyconsulting.com.au"
+  try {
+    const configured = new URL(process.env.NEXT_PUBLIC_SITE_URL || fallback)
+    if (!["https:", "http:"].includes(configured.protocol) || configured.username || configured.password) return fallback
+    return configured.origin
+  } catch {
+    return fallback
+  }
 }
 export async function startCheckout(
   code: string,
@@ -44,7 +46,7 @@ export async function startCheckout(
     if (!couponId) return { error: "That promo code isn't valid." }
     discounts = [{ coupon: couponId }]
   }
-  const origin = await getOrigin()
+  const origin = getSiteOrigin()
 
   // Service products (e.g. Tier 2 assessment) send the buyer to an external
   // app after payment; everything else goes to the secure download page.
@@ -146,7 +148,7 @@ export async function startCartCheckout(
   if (lineItems.length === 0) {
     return { error: "None of the items in your cart are available for purchase." }
   }
-  const origin = await getOrigin()
+  const origin = getSiteOrigin()
   try {
     const session = await stripe.checkout.sessions.create({
       mode: "payment",

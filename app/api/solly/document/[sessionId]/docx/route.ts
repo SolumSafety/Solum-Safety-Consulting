@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server"
 import { getSupabaseAdmin } from "@/lib/supabase-admin"
+import { hasActiveSollyDocumentPayment, requireSollyConversationAccess } from "@/lib/solly/access"
+
+export const dynamic = "force-dynamic"
 // @ts-expect-error — html-to-docx has no bundled type definitions
 import HTMLtoDOCX from "html-to-docx"
 
@@ -13,7 +16,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 
   const { data: session, error } = await supabaseAdmin
     .from("form_sessions")
-    .select("form_code, final_html, status")
+    .select("form_code, final_html, status, conversation_id, form_purchase_id, solly_entitlement_id")
     .eq("id", sessionId)
     .single()
 
@@ -21,8 +24,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     return NextResponse.json({ error: "Document not found." }, { status: 404 })
   }
 
-  // Same gate as the HTML download route — only a delivered session
-  // releases the clean (unwatermarked) content, in any format.
+  if (!(await requireSollyConversationAccess(session.conversation_id)) || !(await hasActiveSollyDocumentPayment(session))) {
+    return NextResponse.json({ error: "Document access requires ownership and an active purchase." }, { status: 403 })
+  }
+
   if (session.status !== "delivered" || !session.final_html) {
     return NextResponse.json({ error: "This document hasn't been unlocked yet." }, { status: 403 })
   }

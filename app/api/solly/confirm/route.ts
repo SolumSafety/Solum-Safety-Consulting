@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from "next/server"
 import { getSupabaseAdmin } from "@/lib/supabase-admin"
+import { isSollySameOrigin, requireSollyConversationAccess } from "@/lib/solly/access"
 
 export async function POST(request: NextRequest) {
+  if (!isSollySameOrigin(request)) return NextResponse.json({ error: "Same-origin request required." }, { status: 403 })
   try {
     const supabaseAdmin = getSupabaseAdmin()
     if (!supabaseAdmin) {
@@ -16,6 +18,8 @@ export async function POST(request: NextRequest) {
     if (!conversationId || !Array.isArray(confirmedCodes) || confirmedCodes.length === 0) {
       return NextResponse.json({ error: "Missing conversationId or confirmedCodes." }, { status: 400 })
     }
+
+    if (!(await requireSollyConversationAccess(conversationId))) return NextResponse.json({ error: "Conversation access required." }, { status: 403 })
 
     const { data: conversation, error: convError } = await supabaseAdmin
       .from("solly_conversations")
@@ -76,6 +80,7 @@ export async function POST(request: NextRequest) {
       .from("solly_conversations")
       .update({ confirmed_form_codes: confirmedCodes, status: "confirmed", updated_at: new Date().toISOString() })
       .eq("id", conversationId)
+      .neq("status", "completed")
 
     if (updateError) {
       console.log("[solly] Failed to update conversation status:", updateError.message)

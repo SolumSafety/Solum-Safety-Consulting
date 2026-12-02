@@ -1,36 +1,40 @@
 import "server-only"
+import { timingSafeEqual } from "node:crypto"
 import type { NextRequest } from "next/server"
 import { getSupabaseAdmin } from "@/lib/supabase-admin"
 
 export type RateLimitResult = { allowed: true } | { allowed: false; retryAfterMinutes: number }
 
-/**
- * Identify the caller for rate-limiting purposes. Vercel sets
- * x-forwarded-for reliably on all traffic reaching these routes.
- */
+/** Vercel supplies the caller address; never use a request email as identity. */
 export function getClientIdentifier(request: NextRequest): string {
   const forwarded = request.headers.get("x-forwarded-for")
-  const ip = forwarded?.split(",")[0]?.trim()
-  return ip || "unknown"
+  return forwarded?.split(",")[0]?.trim() || "unknown"
 }
 
-/**
- * Checks and increments the rate limit for this identifier+route in one
- * atomic DB call. Fails OPEN (allows the request) if Supabase is
- * unreachable — a rate limiter outage should degrade gracefully, not take
- * down Solly entirely. Errors are logged so an outage is still visible.
- */
+function validAdminBypass(provided: string | undefined): boolean {
+  const expected = process.env.SOLLY_ADMIN_BYPASS_KEY
+  if (!provided || !expected) return false
+  const left = Buffer.from(provided)
+  const right = Buffer.from(expected)
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+
+/** Atomically count requests. Storage errors must not authorise paid AI use. */
 export async function checkRateLimit(params: {
   identifier: string
   route: string
   maxRequests: number
   windowMinutes: number
+  bypassKey?: string
+  failClosed?: boolean
 }): Promise<RateLimitResult> {
-  const { identifier, route, maxRequests, windowMinutes } = params
+  const { identifier, route, maxRequests, windowMinutes, bypassKey } = params
+  if (validAdminBypass(bypassKey)) return { allowed: true }
+  const denied: RateLimitResult = { allowed: false, retryAfterMinutes: windowMinutes }
   const supabaseAdmin = getSupabaseAdmin()
   if (!supabaseAdmin) {
-    console.log("[solly] Rate limiter: Supabase unavailable, failing open for", identifier, route)
-    return { allowed: true }
+    console.error("[solly] Rate limiter unavailable for", route)
+    return denied
   }
 
   const { data, error } = await supabaseAdmin.rpc("solly_increment_rate_limit", {
@@ -38,15 +42,9 @@ export async function checkRateLimit(params: {
     p_route: route,
     p_window_minutes: windowMinutes,
   })
-
-  if (error) {
-    console.log("[solly] Rate limiter error, failing open:", error.message)
-    return { allowed: true }
+  if (error || typeof data !== "number" || !Number.isFinite(data)) {
+    console.error("[solly] Rate limit could not be verified:", error?.message ?? "Invalid counter")
+    return denied
   }
-
-  const count = typeof data === "number" ? data : 0
-  if (count > maxRequests) {
-    return { allowed: false, retryAfterMinutes: windowMinutes }
-  }
-  return { allowed: true }
+  return data > maxRequests ? denied : { allowed: true }
 }

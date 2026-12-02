@@ -8,7 +8,7 @@ export default function robots(): MetadataRoute.Robots {
       userAgent: "*",
       allow: "/",
       // Post-purchase and internal utility routes shouldn't be indexed.
-      disallow: ["/download", "/assessment-access"],
+      disallow: ["/download", "/assessment-access", "/blog/admin", "/api"],
     },
     sitemap: `${baseUrl}/sitemap.xml`,
     host: baseUrl,

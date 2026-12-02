@@ -1,17 +1,11 @@
 import { NextRequest, NextResponse } from "next/server"
-import { headers } from "next/headers"
 import { getSupabaseAdmin } from "@/lib/supabase-admin"
 import { stripe } from "@/lib/stripe"
-
-async function getOrigin() {
-  const headersList = await headers()
-  return (
-    headersList.get("origin") ??
-    (headersList.get("host") ? `https://${headersList.get("host")}` : "")
-  )
-}
+import { isSollySameOrigin, getVerifiedSollyEmail, normalizeSollyEmail, requireSollyConversationAccess, hasActiveSollyDocumentPayment } from "@/lib/solly/access"
+import { SOLLY_PACKAGE_SKU } from "@/lib/solly-entitlement"
 
 export async function POST(request: NextRequest) {
+  if (!isSollySameOrigin(request)) return NextResponse.json({ error: "Same-origin request required." }, { status: 403 })
   try {
     const supabaseAdmin = getSupabaseAdmin()
     if (!supabaseAdmin) {
@@ -23,9 +17,10 @@ export async function POST(request: NextRequest) {
       email: string
     }
 
-    if (!conversationId || !email) {
-      return NextResponse.json({ error: "Missing conversationId or email." }, { status: 400 })
-    }
+    if (!conversationId) return NextResponse.json({ error: "Missing conversationId." }, { status: 400 })
+    if (!(await requireSollyConversationAccess(conversationId))) return NextResponse.json({ error: "Conversation access required." }, { status: 403 })
+    const verifiedEmail = await getVerifiedSollyEmail()
+    const checkoutEmail = verifiedEmail ?? normalizeSollyEmail(email)
 
     const { data: conversation, error: convError } = await supabaseAdmin
       .from("solly_conversations")
@@ -48,7 +43,7 @@ export async function POST(request: NextRequest) {
       .eq("conversation_id", conversationId)
       .in("form_code", confirmedCodes)
 
-    if (sessionsError || !sessions || sessions.length === 0) {
+    if (sessionsError || !sessions || sessions.length !== confirmedCodes.length) {
       return NextResponse.json({ error: "Drafts not ready yet — run /api/solly/draft first." }, { status: 400 })
     }
 
@@ -63,21 +58,23 @@ export async function POST(request: NextRequest) {
     // ---------------------------------------------------------------
     // TRUE branch — client already holds the SolumWHS package entitlement.
     // ---------------------------------------------------------------
-    const { data: entitlement, error: entError } = await supabaseAdmin
-      .from("solly_entitlements")
-      .select("id")
-      .eq("email", email)
-      .eq("status", "paid")
-      .maybeSingle()
-
+    if (sessions.every((session) => session.status === "delivered")) {
+      const active = await Promise.all(sessions.map((session) => hasActiveSollyDocumentPayment(session)))
+      if (active.every(Boolean)) return NextResponse.json({ unlocked: true, method: "existing_purchase", documents: sessions.map((session) => ({ formCode: session.form_code, sessionId: session.id })) })
+    }
+    const { data: entitlement, error: entError } = verifiedEmail
+      ? await supabaseAdmin.from("solly_entitlements").select("id")
+          .eq("email", verifiedEmail).eq("product_sku", SOLLY_PACKAGE_SKU).eq("status", "paid").limit(1).maybeSingle()
+      : { data: null, error: null }
     if (entError) {
       console.log("[solly] Entitlement lookup failed:", entError.message)
+      return NextResponse.json({ error: "Could not check bundle access. Please try again." }, { status: 503 })
     }
 
     if (entitlement) {
       const unlocked = []
       for (const session of sessions) {
-        if (session.status !== "delivered") {
+        if (session.status !== "delivered" || !(await hasActiveSollyDocumentPayment(session))) {
           const { error: unlockError } = await supabaseAdmin
             .from("form_sessions")
             .update({
@@ -89,17 +86,18 @@ export async function POST(request: NextRequest) {
 
           if (unlockError) {
             console.log("[solly] Failed to unlock session", session.id, unlockError.message)
-            continue
+            return NextResponse.json({ error: "Could not unlock documents. Please try again." }, { status: 503 })
           }
         }
-        unlocked.push({ formCode: session.form_code, sessionId: session.id, finalHtml: session.final_html })
+        unlocked.push({ formCode: session.form_code, sessionId: session.id })
       }
 
-      await supabaseAdmin
+      const { error: completeError } = await supabaseAdmin
         .from("solly_conversations")
-        .update({ status: "completed", updated_at: new Date().toISOString() })
+        .update({ status: "completed", client_email: verifiedEmail, updated_at: new Date().toISOString() })
         .eq("id", conversationId)
 
+      if (completeError) return NextResponse.json({ error: "Could not finish document access." }, { status: 503 })
       return NextResponse.json({
         unlocked: true,
         method: "entitlement",
@@ -142,18 +140,19 @@ export async function POST(request: NextRequest) {
       quantity: 1,
     }))
 
-    const origin = await getOrigin()
+    if (!checkoutEmail) return NextResponse.json({ error: "Enter a valid contact email for checkout, or verify your purchase email." }, { status: 400 })
+    const origin = new URL(process.env.NEXT_PUBLIC_SITE_URL || request.nextUrl.origin).origin
 
     const session = await stripe.checkout.sessions.create({
       mode: "payment",
       line_items: lineItems,
-      customer_email: email,
+      customer_email: checkoutEmail,
       metadata: {
         conversationId,
         codes: purchasable.map((t) => t.code).join(","),
       },
-      success_url: `${origin}/api/solly/verify?session_id={CHECKOUT_SESSION_ID}&conversation_id=${conversationId}`,
-      cancel_url: `${origin}/solly?conversation=${conversationId}`,
+      success_url: `${origin}/api/solly/verify?session_id={CHECKOUT_SESSION_ID}&conversation_id=${encodeURIComponent(conversationId)}`,
+      cancel_url: `${origin}/solly?conversation=${encodeURIComponent(conversationId)}`,
     })
 
     if (!session.url) {
@@ -162,8 +161,9 @@ export async function POST(request: NextRequest) {
 
     await supabaseAdmin
       .from("solly_conversations")
-      .update({ status: "ready_for_purchase", updated_at: new Date().toISOString() })
+      .update({ status: "ready_for_purchase", client_email: checkoutEmail, updated_at: new Date().toISOString() })
       .eq("id", conversationId)
+      .neq("status", "completed")
 
     return NextResponse.json({
       unlocked: false,

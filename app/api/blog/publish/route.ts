@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from "next/server"
 import { getSupabaseAdmin } from "@/lib/supabase-admin"
+import { hasBlogAdminAccess } from "@/lib/blog-admin"
 
 export async function POST(request: NextRequest) {
-  const bypassKey = request.headers.get("x-solly-bypass")
-  const expected = process.env.ADMIN_REVIEW_KEY
-  if (!expected || bypassKey !== expected) {
+  if (!hasBlogAdminAccess(request)) {
     return NextResponse.json({ error: "Not authorized." }, { status: 401 })
   }
 
@@ -16,6 +15,9 @@ export async function POST(request: NextRequest) {
   const { postId, action } = (await request.json()) as { postId: string; action: "publish" | "unpublish" | "delete" }
   if (!postId || !action) {
     return NextResponse.json({ error: "Missing postId or action." }, { status: 400 })
+  }
+  if (!["publish", "unpublish", "delete"].includes(action)) {
+    return NextResponse.json({ error: "Invalid action." }, { status: 400 })
   }
 
   if (action === "delete") {

@@ -7,12 +7,13 @@ const SENT_MARKER = "solum_owner_notification_id"
 
 export async function notifyPaidPurchase(checkout: Stripe.Checkout.Session): Promise<void> {
   // Never notify on an abandoned/unpaid checkout or on sandbox tests.
-  if (!checkout.livemode || checkout.mode !== "payment") return
-  if (checkout.payment_status !== "paid") return
+  if (!checkout.livemode || checkout.mode !== "payment" || checkout.status !== "complete") return
+  if (checkout.payment_status !== "paid" && checkout.payment_status !== "no_payment_required") return
 
   const session = await stripe.checkout.sessions.retrieve(checkout.id)
   if (session.metadata?.[SENT_MARKER]) return
-  if (session.payment_status !== "paid") return
+  if (!session.livemode || session.mode !== "payment" || session.status !== "complete") return
+  if (session.payment_status !== "paid" && session.payment_status !== "no_payment_required") return
 
   const items: Stripe.LineItem[] = []
   for await (const item of stripe.checkout.sessions.listLineItems(session.id, { limit: 100 })) {
